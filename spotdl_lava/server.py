@@ -43,9 +43,13 @@ class Handler(SimpleHTTPRequestHandler):
             data = {}
         if self.path == "/api/add":
             return self._json(self.manager.add(str(data.get("link", ""))))
-        if self.path == "/api/location":
-            self.manager.refresh_location()
-            return self._json({"ok": True})
+        if self.path == "/api/retry":
+            return self._json(self.manager.retry(int(data.get("id", 0))))
+        if self.path == "/api/retry-failed":
+            return self._json(self.manager.retry_failed())
+        if self.path == "/api/open":
+            item_id = data.get("id")
+            return self._json(self.manager.open_location(None if item_id is None else int(item_id)))
         self._json({"ok": False, "message": "not found"}, 404)
 
 

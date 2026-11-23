@@ -36,8 +36,9 @@ def main() -> None:
 
     out = Path(tempfile.mkdtemp())
     steps = []
-    result = youtube.download(songs[0]["song"], out, ffmpeg_path(), runtimes,
-                              lambda p, m: steps.append(round(p)))
+    result, path = youtube.download(songs[0]["song"], out, ffmpeg_path(), runtimes,
+                                    lambda p, m: steps.append(round(p)))
+    print("saved to:", path)
     files = list(out.iterdir())
     print("result:", result, "| progress:", steps[:3], "...", steps[-3:], "| files:", [f.name for f in files])
     mp3 = [f for f in files if f.suffix == ".mp3"]

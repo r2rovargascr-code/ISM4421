@@ -1,16 +1,16 @@
-"""Download queue, ETA and IP location for the spotDL lava UI."""
+"""Download queue (parallel downloads, retries, ETA) for the spotDL lava UI."""
 
 from __future__ import annotations
 
 import itertools
-import json
 import logging
+import os
 import random
 import shutil
+import subprocess
 import sys
 import threading
 import time
-import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -63,6 +63,8 @@ class Item:
     status: str = "queued"  # queued | downloading | done | skipped | error
     progress: float = 0.0  # 0-100
     error: Optional[str] = None
+    attempts: int = 0
+    path: Optional[Path] = None
     song: Any = field(default=None, repr=False)
 
     def public(self) -> dict:
@@ -75,6 +77,7 @@ class Item:
             "status": self.status,
             "progress": round(self.progress, 1),
             "error": self.error,
+            "has_file": self.path is not None,
         }
 
 
@@ -158,7 +161,8 @@ class SpotdlEngine:
             for song in songs
         ]
 
-    def download(self, song: Any, on_progress: Callable[[float, str], None]) -> str:
+    def download(self, song: Any, on_progress: Callable[[float, str], None]) -> tuple[str, Optional[Path]]:
+        """Returns ("done" | "skipped", path of the MP3)."""
         if isinstance(song, dict) and song.get("source") in ("youtube", "spotify"):
             from . import youtube
 
@@ -178,10 +182,10 @@ class SpotdlEngine:
         finally:
             self._on_progress = None
         if self._last_message == "Skipped":
-            return "skipped"
+            return "skipped", Path(path) if path else None
         if path is None:
             raise RuntimeError("No match found or download failed")
-        return "done"
+        return "done", Path(path)
 
 
 class DemoEngine:
@@ -206,169 +210,199 @@ class DemoEngine:
             for i, (t, a, d) in enumerate(self.SONGS)
         ]
 
-    def download(self, song: Any, on_progress: Callable[[float, str], None]) -> str:
+    def download(self, song: Any, on_progress: Callable[[float, str], None]) -> tuple[str, Optional[Path]]:
         total = random.uniform(5, 10)
         start = time.monotonic()
         while (elapsed := time.monotonic() - start) < total:
             on_progress(min(99.0, elapsed / total * 100), "Downloading")
             time.sleep(0.2)
         on_progress(100.0, "Done")
-        return "done"
-
-
-# ---------------------------------------------------------------- location
-
-LOCATION_SERVICES = [
-    ("https://ipwho.is/", lambda d: (d.get("success") is not False) and
-        (d.get("ip"), d.get("country_code"), d.get("country"))),
-    ("https://ipapi.co/json/", lambda d: (d.get("ip"), d.get("country_code"), d.get("country_name"))),
-    ("https://ipinfo.io/json", lambda d: (d.get("ip"), d.get("country"), d.get("country"))),
-]
-
-
-def lookup_location(timeout: float = 6.0) -> dict:
-    """Return the public IP's country, trying several free services in turn."""
-    for url, parse in LOCATION_SERVICES:
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "spotdl-lava/1.0"})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                parsed = parse(json.load(resp))
-            if parsed and parsed[1]:
-                ip, code, country = parsed
-                return {"status": "ok", "ip": ip, "code": str(code).upper(), "country": country or code}
-        except Exception as exc:  # network errors, bad JSON, rate limits
-            log.debug("location lookup via %s failed: %s", url, exc)
-    return {"status": "error"}
+        return "done", None
 
 
 # ---------------------------------------------------------------- manager
 
 
+
+def open_in_file_manager(path: Path) -> None:
+    """Show `path` in Explorer / Finder (selected if it is a file), or open the folder."""
+    if sys.platform == "win32":
+        if path.is_file():
+            subprocess.Popen(f'explorer /select,"{path}"')
+        else:
+            os.startfile(str(path))  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", "-R", str(path)] if path.is_file() else ["open", str(path)])
+    else:
+        subprocess.Popen(["xdg-open", str(path.parent if path.is_file() else path)])
+
+
 class Manager:
-    """Owns the queue. One worker thread looks up links and downloads songs in order."""
+    """Owns the queue.
 
-    LOCATION_INTERVAL = 60  # seconds between IP checks
+    One worker thread reads links (and creates the engine). Songs then download in
+    parallel, up to PARALLEL at a time, each on its own thread under a watchdog: a song
+    that stops making progress is abandoned and retried, so one stuck song never holds
+    up the rest.
+    """
 
-    def __init__(self, engine_factory: Callable[[], Any]):
+    PARALLEL = 6          # songs downloading at the same time
+    STALL_SECONDS = 180   # no progress for this long counts as stuck
+    AUTO_RETRIES = 1      # extra attempts for a failed or stuck song
+
+    def __init__(self, engine_factory: Callable[[], Any], output_dir: Optional[Path] = None):
         self._engine_factory = engine_factory
+        self._output_dir = output_dir
         self._lock = threading.Lock()
         self._wake = threading.Event()
-        self._relocate = threading.Event()
         self._ids = itertools.count(1)
         self._items: list[Item] = []
         self._links: list[str] = []
         self._looking_up = False
         self._message = ""
-        self._current: Optional[Item] = None
-        self._current_started = 0.0
-        self._song_times: list[float] = []
-        self._location: dict = {"status": "checking"}
-        threading.Thread(target=self._worker, name="downloader", daemon=True).start()
-        threading.Thread(target=self._location_loop, name="location", daemon=True).start()
+        self._engine: Any = None
+        self._active: dict[int, dict] = {}   # item id -> {"thread", "started", "last_progress", "last_change"}
+        self._batch_started: Optional[float] = None
+        self._batch_finished = 0
+        threading.Thread(target=self._link_worker, name="links", daemon=True).start()
+        threading.Thread(target=self._scheduler, name="downloads", daemon=True).start()
 
     # -- called from the UI
 
     def add(self, link: str) -> dict:
         link = (link or "").strip()
         if not link:
-            return {"ok": False, "message": "Paste a Spotify link first"}
+            return {"ok": False, "message": "Paste a Spotify or YouTube Music link first"}
         with self._lock:
             self._links.append(link)
         self._wake.set()
         return {"ok": True}
 
-    def refresh_location(self) -> None:
+    def retry(self, item_id: int) -> dict:
         with self._lock:
-            self._location = {**self._location, "status": "checking"}
-        self._relocate.set()
+            item = self._find(item_id)
+            if item is None or item.status != "error":
+                return {"ok": False}
+            self._requeue(item, reset_attempts=True)
+        return {"ok": True}
+
+    def retry_failed(self) -> dict:
+        with self._lock:
+            failed = [i for i in self._items if i.status == "error"]
+            for item in failed:
+                self._requeue(item, reset_attempts=True)
+        return {"ok": True, "count": len(failed)}
+
+    def open_location(self, item_id: Optional[int] = None) -> dict:
+        """Show a song's MP3 in the file manager; the download folder if it isn't there yet."""
+        with self._lock:
+            item = self._find(item_id) if item_id is not None else None
+            path = item.path if item and item.path else None
+        if path is None or not path.exists():
+            if self._output_dir is None:
+                return {"ok": False, "message": "No download folder in demo mode"}
+            path = self._output_dir
+            path.mkdir(parents=True, exist_ok=True)
+        try:
+            open_in_file_manager(path)
+        except Exception as exc:
+            log.warning("could not open %s: %s", path, exc)
+            return {"ok": False, "message": f"Couldn't open {path}"}
+        return {"ok": True}
 
     def state(self) -> dict:
         with self._lock:
             items = [i.public() for i in self._items]
             finished = sum(i.status in FINISHED for i in self._items)
-            cur = self._current
+            failed = sum(i.status == "error" for i in self._items)
+            downloading = [i for i in self._items if i.status == "downloading"]
             total = len(self._items)
-            overall = (finished + (cur.progress / 100 if cur else 0)) / total if total else 0.0
+            overall = (finished + sum(i.progress / 100 for i in downloading)) / total if total else 0.0
             return {
                 "items": items,
                 "finished": finished,
+                "failed": failed,
+                "downloading": len(downloading),
                 "overall": overall,
                 "eta": self._eta_locked(),
                 "busy": self._looking_up or bool(self._links),
                 "message": self._message,
-                "location": dict(self._location),
             }
 
-    # -- internals
+    # -- internals (call with the lock held)
+
+    def _find(self, item_id: Optional[int]) -> Optional[Item]:
+        return next((i for i in self._items if i.id == item_id), None)
+
+    def _requeue(self, item: Item, reset_attempts: bool = False) -> None:
+        item.status, item.progress, item.error = "queued", 0.0, None
+        if reset_attempts:
+            item.attempts = 0
 
     def _eta_locked(self) -> Optional[int]:
         queued = sum(i.status == "queued" for i in self._items)
-        cur = self._current
-        if cur is None and queued == 0:
+        downloading = [i for i in self._items if i.status == "downloading"]
+        if not queued and not downloading:
             return None
-        avg = sum(self._song_times) / len(self._song_times) if self._song_times else None
-        remaining = 0.0
-        per_song = avg or 30.0
-        if cur is not None:
-            elapsed = time.monotonic() - self._current_started
-            p = cur.progress / 100
-            estimate = elapsed / p if p >= 0.15 else per_song
-            remaining = max(estimate - elapsed, 0.0)
-            if avg is None and p >= 0.15:
-                per_song = estimate
-        return round(remaining + per_song * queued)
+        remaining = queued + sum(1 - i.progress / 100 for i in downloading)
+        elapsed = time.monotonic() - (self._batch_started or time.monotonic())
+        done = self._batch_finished + sum(i.progress / 100 for i in downloading)
+        if done >= 0.5 and elapsed > 5:
+            rate = done / elapsed          # songs per second across all parallel downloads
+            return round(remaining / rate)
+        return round(remaining * 40 / max(1, min(self.PARALLEL, queued + len(downloading))))
 
-    def _next_job(self):
-        with self._lock:
-            if self._links:
-                self._looking_up = True
-                return "link", self._links.pop(0)
-            for item in self._items:
-                if item.status == "queued":
-                    item.status = "downloading"
-                    item.progress = 0.0
-                    self._current = item
-                    self._current_started = time.monotonic()
-                    return "song", item
-        return None
+    # -- link worker: reads links, creates the engine, downloads spotDL-only songs
 
-    def _worker(self) -> None:
-        engine = None
+    def _link_worker(self) -> None:
         while True:
-            job = self._next_job()
-            if job is None:
-                self._wake.wait()
+            with self._lock:
+                link = self._links.pop(0) if self._links else None
+                if link:
+                    self._looking_up = True
+                spotdl_item = None
+                if link is None and self._engine is not None:
+                    spotdl_item = next((i for i in self._items
+                                        if i.status == "queued" and not isinstance(i.song, (dict, type(None)))
+                                        ), None)
+                    if spotdl_item:
+                        self._start_locked(spotdl_item, thread=None)
+            if link is None and spotdl_item is None:
+                self._wake.wait(1.0)
                 self._wake.clear()
                 continue
-            kind, payload = job
-            if engine is None:
-                try:
-                    self._set_message("Starting spotDL…")
-                    engine = self._engine_factory()
-                    self._set_message("")
-                except Exception as exc:
-                    log.exception("could not start spotDL")
-                    self._fail_job(kind, payload, f"Could not start spotDL: {exc}")
-                    continue
-            if kind == "link":
-                self._lookup(engine, payload)
+            if not self._ensure_engine():
+                continue
+            if link:
+                self._lookup(link)
             else:
-                self._download(engine, payload)
+                # spotDL Song objects must stay on the thread that created the engine
+                self._run_song(spotdl_item)
 
-    def _fail_job(self, kind: str, payload: Any, message: str) -> None:
+    def _ensure_engine(self) -> bool:
+        if self._engine is not None:
+            return True
+        try:
+            self._set_message("Starting…")
+            engine = self._engine_factory()
+        except Exception as exc:
+            log.exception("could not start the downloader")
+            with self._lock:
+                self._message = f"Could not start the downloader: {exc}"
+                self._looking_up = False
+                self._links.clear()
+            return False
         with self._lock:
-            self._message = message
-            self._looking_up = False
-            if kind == "song":
-                payload.status, payload.error = "error", message
-                self._current = None
+            self._engine = engine
+            self._message = ""
+        return True
 
-    def _lookup(self, engine: Any, link: str) -> None:
+    def _lookup(self, link: str) -> None:
         self._set_message("Looking up link…")
         log.info("looking up %s", link)
         started = time.monotonic()
         try:
-            found = engine.search(link)
+            found = self._engine.search(link)
             log.info("found %d songs in %.0fs", len(found), time.monotonic() - started)
         except Exception as exc:
             log.exception("search failed for %s", link)
@@ -391,74 +425,90 @@ class Manager:
             if getattr(found, "note", ""):
                 self._message = f"{found.note}. {self._message}"
 
-    def _download(self, engine: Any, item: Item) -> None:
+    # -- scheduler: keeps up to PARALLEL songs downloading and watches for stuck ones
+
+    def _scheduler(self) -> None:
+        while True:
+            time.sleep(0.5)
+            now = time.monotonic()
+            with self._lock:
+                # watchdog
+                for item_id, slot in list(self._active.items()):
+                    item = self._find(item_id)
+                    if item is None or slot["thread"] is None:
+                        continue
+                    if item.progress != slot["last_progress"]:
+                        slot["last_progress"], slot["last_change"] = item.progress, now
+                    elif now - slot["last_change"] > self.STALL_SECONDS:
+                        log.error("%s - %s stuck at %d%% for %ds; giving up on this attempt",
+                                  item.artist, item.title, item.progress, self.STALL_SECONDS)
+                        del self._active[item_id]
+                        self._finish_locked(item, "error", None,
+                                            f"Stuck at {item.progress:.0f}% for {self.STALL_SECONDS // 60} minutes")
+                if self._engine is None:
+                    continue
+                # start more songs
+                free = self.PARALLEL - sum(1 for s in self._active.values() if s["thread"] is not None)
+                for item in self._items:
+                    if free <= 0:
+                        break
+                    if item.status == "queued" and isinstance(item.song, (dict, type(None))):
+                        thread = threading.Thread(target=self._run_song, args=(item,), name=f"song-{item.id}",
+                                                  daemon=True)
+                        self._start_locked(item, thread)
+                        thread.start()
+                        free -= 1
+                if not self._active and not any(i.status == "queued" for i in self._items):
+                    self._batch_started, self._batch_finished = None, 0
+
+    def _start_locked(self, item: Item, thread: Optional[threading.Thread]) -> None:
+        item.status, item.progress, item.error = "downloading", 0.0, None
+        item.attempts += 1
+        now = time.monotonic()
+        if self._batch_started is None:
+            self._batch_started, self._batch_finished = now, 0
+        self._active[item.id] = {"thread": thread, "attempt": item.attempts, "started": now,
+                                 "last_progress": -1.0, "last_change": now}
+
+    def _run_song(self, item: Item) -> None:
+        with self._lock:
+            attempt = item.attempts
         last_step = [""]
 
         def on_progress(progress: float, message: str) -> None:
+            with self._lock:
+                if self._active.get(item.id, {}).get("attempt") != attempt:
+                    return  # this attempt was abandoned as stuck
+                item.progress = max(item.progress, min(progress, 100.0))
             if message and message != last_step[0]:
                 last_step[0] = message
                 log.info("  %s - %s: %s (%d%%)", item.artist, item.title, message, progress)
-            with self._lock:
-                item.progress = max(item.progress, min(progress, 100.0))
 
-        log.info("downloading %s - %s", item.artist, item.title)
+        log.info("downloading %s - %s (attempt %d)", item.artist, item.title, attempt)
         started = time.monotonic()
-        if isinstance(item.song, dict):
-            # yt-dlp work runs on a helper thread so a hung download can't block the queue
-            result, error = self._run_watched(item, lambda: engine.download(item.song, on_progress))
-        else:  # spotDL Song objects must stay on this (the event loop's) thread
-            try:
-                result, error = engine.download(item.song, on_progress), None
-            except Exception as exc:
-                log.exception("download failed: %s - %s", item.artist, item.title)
-                result, error = "error", str(exc)
+        try:
+            result, path = self._engine.download(item.song, on_progress)
+            error = None
+        except Exception as exc:
+            log.exception("download failed: %s - %s", item.artist, item.title)
+            result, path, error = "error", None, str(exc)
         log.info("%s: %s - %s after %.0fs%s", result, item.artist, item.title,
                  time.monotonic() - started, f" ({error})" if error else "")
         with self._lock:
-            item.status, item.error = result, error
-            item.progress = 100.0
-            if result == "done":
-                self._song_times.append(time.monotonic() - self._current_started)
-            self._current = None
+            if self._active.get(item.id, {}).get("attempt") != attempt:
+                return  # abandoned as stuck; a retry owns the item now
+            del self._active[item.id]
+            self._finish_locked(item, result, path, error)
 
-    STALL_SECONDS = 300  # a song with no progress for this long is given up on
-
-    def _run_watched(self, item: Item, work: Callable[[], str]) -> tuple[str, Optional[str]]:
-        box: dict = {}
-
-        def run() -> None:
-            try:
-                box["result"] = work()
-            except Exception as exc:
-                log.exception("download failed: %s - %s", item.artist, item.title)
-                box["error"] = str(exc)
-
-        thread = threading.Thread(target=run, name="song", daemon=True)
-        thread.start()
-        last_progress, last_change = -1.0, time.monotonic()
-        while thread.is_alive():
-            thread.join(1.0)
-            with self._lock:
-                progress = item.progress
-            now = time.monotonic()
-            if progress != last_progress:
-                last_progress, last_change = progress, now
-            elif now - last_change > self.STALL_SECONDS:
-                log.error("%s - %s made no progress for %ds at %d%%; skipping it",
-                          item.artist, item.title, self.STALL_SECONDS, progress)
-                return "error", f"Stalled at {progress:.0f}% for {self.STALL_SECONDS // 60} minutes, skipped"
-        if "error" in box:
-            return "error", box["error"]
-        return box.get("result", "error"), None
+    def _finish_locked(self, item: Item, result: str, path: Optional[Path], error: Optional[str]) -> None:
+        if result == "error" and item.attempts <= self.AUTO_RETRIES:
+            log.info("retrying %s - %s", item.artist, item.title)
+            self._requeue(item)
+            return
+        item.status, item.error, item.path = result, error, path
+        item.progress = 100.0
+        self._batch_finished += 1
 
     def _set_message(self, message: str) -> None:
         with self._lock:
             self._message = message
-
-    def _location_loop(self) -> None:
-        while True:
-            location = lookup_location()
-            with self._lock:
-                self._location = location
-            self._relocate.wait(self.LOCATION_INTERVAL)
-            self._relocate.clear()

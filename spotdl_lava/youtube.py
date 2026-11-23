@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import logging
 import re
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import parse_qs, urlparse
@@ -195,18 +197,27 @@ def safe_filename(name: str) -> str:
     return name.strip().rstrip(". ")[:180] or "song"
 
 
+def target_path(song: dict, output_dir: Path) -> Path:
+    stem = safe_filename(f"{song['artist']} - {song['title']}")
+    return output_dir / f"{stem}.mp3"
+
+
 def download(song: dict, output_dir: Path, ffmpeg: str, js_runtimes: dict,
-             on_progress: Callable[[float, str], None]) -> str:
-    """Download one song as an MP3 with tags and cover art. Returns "done" or "skipped"."""
+             on_progress: Callable[[float, str], None]) -> tuple[str, Path]:
+    """Download one song as an MP3 with tags and cover art.
+
+    Returns ("done" | "skipped", path to the MP3). Work happens in a private temporary
+    folder, so a download abandoned as stuck can never clash with a retry of the same song.
+    """
     from yt_dlp import YoutubeDL
     from yt_dlp.utils import DownloadError
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    stem = safe_filename(f"{song['artist']} - {song['title']}")
-    target = output_dir / f"{stem}.mp3"
+    target = target_path(song, output_dir)
     if target.exists():
-        on_progress(100.0, "Skipped")
-        return "skipped"
+        on_progress(100.0, "Already downloaded")
+        return "skipped", target
+    work = Path(tempfile.mkdtemp(prefix="spotdl-lava-"))
 
     def progress_hook(d: dict) -> None:
         if d.get("status") == "downloading":
@@ -224,7 +235,7 @@ def download(song: dict, output_dir: Path, ffmpeg: str, js_runtimes: dict,
 
     options = {
         "format": "bestaudio/best",
-        "outtmpl": {"default": str(output_dir / f"{stem}.%(ext)s")},
+        "outtmpl": {"default": str(work / "song.%(ext)s")},
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
@@ -246,16 +257,23 @@ def download(song: dict, output_dir: Path, ffmpeg: str, js_runtimes: dict,
     }
     on_progress(2.0, "Starting")
     try:
-        with YoutubeDL(options) as ydl:
-            ydl.download([song["url"]])
-    except DownloadError as exc:
-        raise RuntimeError(str(exc).replace("ERROR: ", "", 1)) from exc
-    if not target.exists():
-        raise RuntimeError("Download finished but no MP3 was produced")
-    on_progress(97.0, "Writing tags")
-    _write_tags(target, song)
+        try:
+            with YoutubeDL(options) as ydl:
+                ydl.download([song["url"]])
+        except DownloadError as exc:
+            raise RuntimeError(str(exc).replace("ERROR: ", "", 1)) from exc
+        produced = work / "song.mp3"
+        if not produced.exists():
+            raise RuntimeError("Download finished but no MP3 was produced")
+        on_progress(97.0, "Writing tags")
+        _write_tags(produced, song)
+        if target.exists():  # an earlier attempt finished meanwhile
+            return "skipped", target
+        shutil.move(str(produced), str(target))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
     on_progress(100.0, "Done")
-    return "done"
+    return "done", target
 
 
 def _write_tags(path: Path, song: dict) -> None:

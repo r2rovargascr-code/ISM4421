@@ -19,7 +19,9 @@ const backend = {
       Object.assign(this, {
         state: () => api.state(),
         add: (link) => api.add(link),
-        refreshLocation: () => api.refresh_location(),
+        retry: (id) => api.retry(id),
+        retryFailed: () => api.retry_failed(),
+        openLocation: (id) => api.open_location(id ?? null),
         getPrefs: () => api.get_prefs(),
         setPref: (key, value) => api.set_pref(key, value),
         minimize: () => api.minimize(),
@@ -34,7 +36,9 @@ const backend = {
       Object.assign(this, {
         state: () => fetch('/api/state', { cache: 'no-store' }).then((r) => r.json()),
         add: (link) => post('/api/add', { link }),
-        refreshLocation: () => post('/api/location'),
+        retry: (id) => post('/api/retry', { id }),
+        retryFailed: () => post('/api/retry-failed'),
+        openLocation: (id) => post('/api/open', id == null ? {} : { id }),
         getPrefs: async () => {
           const prefs = {};
           for (const b of bubbles) prefs[b.key] = storageGet(b.key);
@@ -217,9 +221,7 @@ function animate(now) {
   requestAnimationFrame(animate);
 }
 
-const flagBubble = makeBubble($('#flag-bubble'), 'bubble-flag', [0.1, 0.2]);
 const etaBubble = makeBubble($('#eta-bubble'), 'bubble-eta', [0.5, 0.5]);
-flagBubble.onTap = () => backend.refreshLocation && backend.refreshLocation();
 window.addEventListener('resize', layoutBubbles);
 
 /* ------------------------------------------------------------------ rendering */
@@ -227,27 +229,7 @@ window.addEventListener('resize', layoutBubbles);
 const RING = 2 * Math.PI * 66;
 for (const c of [$('#ring-bar'), $('#ring-glow')]) c.style.strokeDasharray = RING;
 
-function flagEmoji(code) {
-  // two regional-indicator letters, e.g. "CH" -> 🇨🇭
-  return String.fromCodePoint(...[...code].map((c) => 0x1F1E6 + c.charCodeAt(0) - 65));
-}
-
-function renderLocation(loc) {
-  const node = $('#flag-bubble');
-  const flag = $('#flag');
-  node.classList.toggle('checking', loc.status === 'checking');
-  if (loc.status === 'ok' && /^[A-Z]{2}$/.test(loc.code || '')) {
-    node.title = `${loc.country} · ${loc.ip}  (click to re-check)`;
-    flag.textContent = flagEmoji(loc.code);
-    flag.classList.remove('text');
-  } else if (loc.status === 'ok' || loc.status === 'error') {
-    node.title = loc.status === 'ok' ? `${loc.country} · ${loc.ip}` : 'Could not determine your location (click to retry)';
-    flag.textContent = loc.status === 'ok' ? (loc.code || '?') : '?';
-    flag.classList.add('text');
-  }
-}
-
-const STATUS_LABEL = { queued: 'Queued', done: 'Done', skipped: 'Exists', error: 'Failed' };
+const STATUS_LABEL = { queued: 'Queued', done: 'Done', skipped: 'Done', error: 'Retry ↻' };
 const rows = new Map();
 let activeId = null;
 
@@ -262,9 +244,12 @@ function makeRow(item) {
     thumb.append(img);
   }
   const text = el('div');
-  text.append(el('div', 't', item.title), el('div', 'a', item.artist));
+  const name = el('button', 't', item.title);
+  name.type = 'button';
+  name.title = 'Show in folder';
+  text.append(name, el('div', 'a', item.artist));
   li.append(el('span', 'n'), thumb, text, el('span', 'd', item.duration ? clock(item.duration).replace(/^0/, '') : ''), el('span', 's'));
-  li.title = `${item.title} — ${item.artist}`;
+  li.dataset.id = item.id;
   return li;
 }
 
@@ -284,12 +269,13 @@ function renderQueue(items) {
     li.querySelector('.s').textContent =
       item.status === 'downloading' ? `${Math.floor(item.progress)}%` : STATUS_LABEL[item.status] || '';
     li.style.setProperty('--p', `${item.progress}%`);
-    if (item.error) li.title = `${item.title} — ${item.artist}\n${item.error}`;
+    const status = li.querySelector('.s');
+    status.title = item.status === 'error' ? `${item.error || 'Failed'}\nClick to try again` : '';
   });
   for (const [id, li] of rows) {
     if (!seen.has(id)) { li.remove(); rows.delete(id); }
   }
-  // keep the song currently downloading in view
+  // keep the first song still downloading in view
   const active = items.find((it) => it.status === 'downloading');
   if (active && active.id !== activeId) {
     const li = rows.get(active.id);
@@ -299,7 +285,6 @@ function renderQueue(items) {
 }
 
 function render(state) {
-  renderLocation(state.location || {});
   const active = state.eta != null; // something queued or downloading
   const fill = active ? state.overall : 0;
   $('#ring-bar').style.strokeDashoffset = RING * (1 - fill);
@@ -307,7 +292,11 @@ function render(state) {
   $('#eta-box').hidden = !active;
   $('#eta').textContent = active ? clock(state.eta) : '';
   const total = state.items.length;
-  $('#counts').textContent = total ? `${total} song${total === 1 ? '' : 's'} · ${state.finished} done` : 'No songs yet';
+  const parts = [`${total} song${total === 1 ? '' : 's'}`, `${state.finished - state.failed} done`];
+  if (state.downloading) parts.push(`${state.downloading} downloading`);
+  if (state.failed) parts.push(`${state.failed} failed`);
+  $('#counts').textContent = total ? parts.join(' · ') : 'No songs yet';
+  $('#retry-failed').hidden = !state.failed;
   const msg = $('#message');
   msg.textContent = state.message || '';
   msg.classList.toggle('error', /^(Couldn't|Could not|No songs)/.test(state.message || ''));
@@ -335,6 +324,16 @@ $('#add-form').addEventListener('submit', async (e) => {
   else if (res && res.message) $('#message').textContent = res.message;
 });
 $('#btn-close').addEventListener('click', () => backend.close());
+// click a song name: show its MP3 in the folder; click "Retry" on a failed song: try again
+$('#queue').addEventListener('click', (e) => {
+  const li = e.target.closest('.row');
+  if (!li) return;
+  const id = Number(li.dataset.id);
+  if (e.target.closest('.t')) backend.openLocation(id);
+  else if (e.target.closest('.s') && li.classList.contains('error')) backend.retry(id);
+});
+$('#retry-failed').addEventListener('click', () => backend.retryFailed());
+$('#open-folder').addEventListener('click', () => backend.openLocation(null));
 $('#btn-min').addEventListener('click', () => backend.minimize());
 async function toggleMaximize() {
   const maximized = await backend.toggleMaximize();

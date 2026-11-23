@@ -43,10 +43,10 @@
             <feColorMatrix in="blur" mode="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 21 -9"/>
           </filter>
           <radialGradient id="lavaGrad" cx="35%" cy="30%" r="75%">
-            <stop offset="0" stop-color="#9dff8f"/>
-            <stop offset=".25" stop-color="#5be36a"/>
-            <stop offset=".6" stop-color="#2fb84f"/>
-            <stop offset="1" stop-color="#156e2c"/>
+            <stop offset="0" stop-color="#ff66f4"/>
+            <stop offset=".25" stop-color="#ec45b8"/>
+            <stop offset=".6" stop-color="#c2257e"/>
+            <stop offset="1" stop-color="#750e46"/>
           </radialGradient>
         </defs>
         <g filter="url(#goo)" fill="url(#lavaGrad)" opacity=".5">
@@ -69,16 +69,7 @@
         </g>
       </svg>
 
-      <!-- top layer: draggable bubbles -->
-      <div class="bubble flag-bubble" id="flag-bubble" title="Checking location…">
-        <div class="body">
-          <div class="skin"></div>
-          <div class="inner">
-            <div class="flag" id="flag">…</div>
-          </div>
-        </div>
-      </div>
-
+      <!-- top layer: draggable bubble -->
       <div class="bubble eta-bubble" id="eta-bubble">
         <div class="body">
           <div class="skin"></div>
@@ -94,7 +85,14 @@
       </div>
     </div>
 
-    <div class="queue-head"><h2>Queue</h2><span id="counts">No songs yet</span></div>
+    <div class="queue-head">
+      <h2>Queue</h2>
+      <div class="head-right">
+        <button class="link-btn" id="retry-failed" hidden>Retry failed</button>
+        <button class="link-btn" id="open-folder" title="Open the download folder">Open folder</button>
+        <span id="counts">No songs yet</span>
+      </div>
+    </div>
     <ul class="queue" id="queue"></ul>
   </main>
 </div>

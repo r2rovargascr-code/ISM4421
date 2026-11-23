@@ -92,8 +92,14 @@ class Api:
     def add(self, link: str) -> dict:
         return self._manager.add(link)
 
-    def refresh_location(self) -> None:
-        self._manager.refresh_location()
+    def retry(self, item_id: int) -> dict:
+        return self._manager.retry(int(item_id))
+
+    def retry_failed(self) -> dict:
+        return self._manager.retry_failed()
+
+    def open_location(self, item_id=None) -> dict:
+        return self._manager.open_location(None if item_id is None else int(item_id))
 
     def minimize(self) -> None:
         if self._window:
@@ -135,7 +141,7 @@ def main() -> None:
         factory = DemoEngine
     else:
         factory = lambda: SpotdlEngine(args.output.expanduser())  # noqa: E731
-    manager = Manager(factory)
+    manager = Manager(factory, None if args.demo else args.output.expanduser())
 
     if not args.browser:
         try:
