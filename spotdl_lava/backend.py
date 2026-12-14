@@ -171,7 +171,8 @@ class SpotdlEngine:
                 match = youtube.find_on_ytmusic(song["title"], song["artist"], song.get("duration") or 0)
                 song = {**song, "source": "youtube",
                         "url": f"https://music.youtube.com/watch?v={match['video_id']}",
-                        "album": song.get("album") or match["album"]}
+                        "album": song.get("album") or match["album"],
+                        "cover": song.get("cover") or match.get("cover")}
             return youtube.download(song, self._output_dir,
                                     resolve_ffmpeg(self._spotdl.downloader.ffmpeg),
                                     js_runtimes(), on_progress)

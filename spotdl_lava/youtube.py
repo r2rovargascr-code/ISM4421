@@ -62,6 +62,19 @@ def _clean_artist(name: Optional[str]) -> str:
     return re.sub(r"\s+-\s+Topic$", "", name or "").strip()
 
 
+def square_cover(url: Optional[str]) -> Optional[str]:
+    """Full-size square album art, or None when the image is a (wide) video thumbnail.
+
+    YouTube Music serves album art from googleusercontent.com with the size in the URL
+    (e.g. "=w120-h120-l90-rj"), so it can be requested at 1200x1200.
+    """
+    if not url or "googleusercontent.com" not in url:
+        return None
+    if re.search(r"=(w\d+-h\d+|s\d+)", url):
+        return re.sub(r"=(w\d+-h\d+|s\d+)[^/]*$", "=w1200-h1200-l90-rj", url)
+    return url
+
+
 def _entry(video_id: str, title: str, artist: str, duration: Any, cover: Optional[str],
            album: Optional[str] = None) -> dict:
     url = f"https://music.youtube.com/watch?v={video_id}"
@@ -72,7 +85,7 @@ def _entry(video_id: str, title: str, artist: str, duration: Any, cover: Optiona
         "cover": cover,
         "url": url,
         "song": {"source": "youtube", "url": url, "title": title or video_id,
-                 "artist": artist or "Unknown artist", "album": album},
+                 "artist": artist or "Unknown artist", "album": album, "cover": square_cover(cover)},
     }
 
 
@@ -186,7 +199,8 @@ def find_on_ytmusic(title: str, artist: str, duration: int) -> dict:
             break
     if best is None or best_score < 90:
         raise LookupError(f"Couldn't find \"{artist} - {title}\" on YouTube Music")
-    return {"video_id": best["videoId"], "album": (best.get("album") or {}).get("name")}
+    return {"video_id": best["videoId"], "album": (best.get("album") or {}).get("name"),
+            "cover": square_cover(_largest_thumbnail(best.get("thumbnails")))}
 
 
 # ---------------------------------------------------------------- download
@@ -247,7 +261,12 @@ def download(song: dict, output_dir: Path, ffmpeg: str, js_runtimes: dict,
         "ffmpeg_location": ffmpeg,
         "js_runtimes": js_runtimes,
         "writethumbnail": True,
+        # Video thumbnails are 16:9 with the album art in the middle and blurred fill on the
+        # sides: crop them to the centre square (replaced below by real album art when known).
+        "postprocessor_args": {"thumbnailsconvertor+ffmpeg_o": [
+            "-c:v", "mjpeg", "-vf", "crop='if(gt(ih,iw),iw,ih)':'if(gt(iw,ih),ih,iw)'"]},
         "postprocessors": [
+            {"key": "FFmpegThumbnailsConvertor", "format": "jpg", "when": "before_dl"},
             {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": MP3_QUALITY},
             {"key": "FFmpegMetadata", "add_metadata": True},
             {"key": "EmbedThumbnail"},
